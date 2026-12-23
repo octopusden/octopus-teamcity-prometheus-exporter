@@ -9,5 +9,5 @@ jobs:
     with:
       build-args: |
         PYTHON_VERSION=3.12
-      tags: |
-        ghcr.io/${{ github.repository }}:${{ github.ref_name }}
+      # "/" is not valid in an image tag (e.g. Dependabot branches): build only, do not push
+      tags: ${{ !contains(github.ref_name, '/') && format('ghcr.io/{0}:{1}', github.repository, github.ref_name) || '' }}
