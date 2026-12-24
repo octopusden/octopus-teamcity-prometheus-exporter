@@ -10,8 +10,9 @@ from datetime import datetime, timedelta, timezone
 import json
 import re
 import base64
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from failure_cause import UNKNOWN, Problem, classify_log, classify_problems, parse_rules, read_failed_step
 
 
 def get_log_level():
@@ -157,6 +158,23 @@ MAX_WORKERS = int(os.environ.get("MAX_WORKERS", "8"))
 # (substring, case-insensitive) -- e.g. our Maven plugin steps. Matches monit-tc BUILD_STEP_PATTERNS.
 BUILD_STEP_PATTERNS = [p.strip() for p in os.environ.get("BUILD_STEP_PATTERNS", "Build & Publish,Publish").split(",") if p.strip()]
 
+
+def load_failure_cause_rules(raw):
+    """Rules from the FAILURE_CAUSE_RULES setting, or none if it is missing or invalid: failures
+    then stay "unknown", which is better than not reporting them."""
+    try:
+        rules = parse_rules(raw)
+    except ValueError as e:
+        log.error(f"FAILURE_CAUSE_RULES ignored, failures are not matched against rules: {e}")
+        return []
+    log.info(f"Loaded {len(rules)} failure cause rule(s)")
+    return rules
+
+
+FAILURE_CAUSE_RULES = load_failure_cause_rules(os.environ.get("FAILURE_CAUSE_RULES"))
+# Build id -> Verdict, for builds that are still red, so each log is normally read once.
+_VERDICTS_BY_BUILD_ID = {}
+
 # --- Known-answer probe ---
 # Every PROBE_INTERVAL seconds ask TeamCity a question whose answer is known to be non-empty: does
 # template PROBE_TEMPLATE_ID have at least one active build configuration? Only a correct answer
@@ -225,8 +243,10 @@ FAILED_BUILD_GAUGE = Gauge(
     "teamcity_failed_build",
     "Currently-failing (config, branch) whose latest build failed at a monitored meta-runner "
     "step OR a monitored build step, within the last WINDOW_DAYS. Value=1. meta_runner_ids = the "
-    "meta-runner(s) that failed, or the build-step name for a non-meta-runner build-step failure.",
-    ["build_type_id", "build_type_name", "project_name", "branch", "build_url", "meta_runner_ids"]
+    "meta-runner(s) that failed, or the build-step name for a non-meta-runner build-step failure. "
+    "cause = why it failed, owner = who should look at it (user, tooling, infra or unknown).",
+    ["build_type_id", "build_type_name", "project_name", "branch", "build_url", "meta_runner_ids",
+     "cause", "owner"]
 )
 
 PROBE_SUCCESS_COUNTER = Counter(
@@ -486,7 +506,8 @@ def latest_build_on_branch(config_id, branch_name):
     """
     data = _tc_get_json("/app/rest/builds", params={
         "locator": f"buildType:(id:{config_id}),{_branch_locator(branch_name)},count:1",
-        "fields": "build(id,number,status,buildTypeId,branchName,defaultBranch,webUrl,finishDate)"
+        "fields": "build(id,number,status,buildTypeId,branchName,defaultBranch,webUrl,finishDate,"
+                  "problemOccurrences(problemOccurrence(type,details,muted)))"
     })
     builds = data.get("build") or []
     return builds[0] if builds else None
@@ -571,41 +592,95 @@ def match_build_step_failure(failed_step_ids, step_names):
     return None
 
 
+def iter_build_log(build_id):
+    """Stream a build's log line by line; logs are too large to hold in memory."""
+    url = f"{TEAMCITY_URL.rstrip('/')}/downloadBuildLog.html"
+    headers = {**HEADERS, "Accept": "text/plain, */*"}
+    with requests.get(url, headers=headers, params={"buildId": build_id},
+                      timeout=REQUEST_TIMEOUT, stream=True) as r:
+        r.raise_for_status()
+        if urlparse(r.url).path.endswith("/login.html"):
+            raise PermissionError("TeamCity answered with its login page")
+        for line in r.iter_lines(chunk_size=64 * 1024):
+            yield line.decode("utf-8", errors="replace")
+
+
+def read_failed_step_from_log(build_id):
+    """Failed step of a build, read from its log. Retries like _tc_get_json."""
+    for attempt in range(REQUEST_RETRIES + 1):
+        try:
+            return read_failed_step(iter_build_log(build_id))
+        except (requests.Timeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
+            if attempt == REQUEST_RETRIES:
+                raise
+            log.warning(f"Transient error on the log of build {build_id} ({e}); "
+                        f"retry {attempt + 1}/{REQUEST_RETRIES}")
+            time.sleep(2 * (attempt + 1))
+
+
+def classify_failure(build):
+    """Why a red build failed, as a Verdict. Never raises: an error gives UNKNOWN, and is not
+    remembered so the next cycle tries again. The log is read only if TeamCity's own problem
+    text doesn't settle it.
+    """
+    build_id = build.get("id")
+    if build_id in _VERDICTS_BY_BUILD_ID:
+        return _VERDICTS_BY_BUILD_ID[build_id]
+    try:
+        occurrences = (build.get("problemOccurrences") or {}).get("problemOccurrence") or []
+        problems = [
+            Problem(p.get("type") or "", p.get("details") or "")
+            for p in occurrences if not p.get("muted")
+        ]
+        verdict = classify_problems(problems, FAILURE_CAUSE_RULES)
+        if verdict is None and FAILURE_CAUSE_RULES:
+            verdict = classify_log(read_failed_step_from_log(build_id), FAILURE_CAUSE_RULES)
+    except Exception as e:
+        log.warning(f"Could not classify build {build_id}: {e}; reporting it as unknown")
+        return UNKNOWN
+    verdict = verdict or UNKNOWN
+    _VERDICTS_BY_BUILD_ID[build_id] = verdict
+    log.info(f"Build {build_id} classified as cause={verdict.cause} owner={verdict.owner}")
+    return verdict
+
+
 def _check_still_failing(key, windowed_failure, config):
-    """Recovery check for one (config, branch). Returns (key, build_or_None, label):
+    """Recovery check for one (config, branch). Returns (key, build_or_None, label, verdict):
     - build: the current build if latest is still FAILURE; None if recovered/gone.
     - label: meta-runner id(s) whose step failed, OR a matched build-step name -> caller EMITS it;
       ``None`` if the build failed OUTSIDE both (compile/tests/etc.) -> caller EXCLUDES it
       (monit-tc semantics); the sentinel ``"<attribution-error>"`` if the lookup errored.
+    - verdict: why the build failed; ``None`` for a build that isn't emitted.
     """
     btid, branch = key
     try:
         newest = latest_build_on_branch(btid, branch)
     except Exception as e:
         log.warning(f"Latest-build check failed for {btid}@{branch}: {e}; keeping as failing")
-        return key, windowed_failure, "<attribution-error>"
+        verdict = _VERDICTS_BY_BUILD_ID.get(windowed_failure.get("id"), UNKNOWN)
+        return key, windowed_failure, "<attribution-error>", verdict
     if newest is None or newest.get("status") != "FAILURE":
-        return key, None, None  # recovered (latest build is green) or gone -> not currently failing
+        return key, None, None, None  # recovered (latest build is green) or gone -> not currently failing
     # Attribute the failure to the specific meta-runner step(s) that failed.
     try:
         failed_ids = get_failed_step_ids(newest.get("id"))
         hits = attribute_failed_meta_runners(failed_ids, config["step_types"])
     except Exception as e:
         log.warning(f"Failed-step attribution failed for {btid}@{branch}: {e}; keeping as <attribution-error>")
-        return key, newest, "<attribution-error>"
+        return key, newest, "<attribution-error>", classify_failure(newest)
     if hits:
-        return key, newest, ",".join(hits)  # failed AT a monitored meta-runner -> count it
+        return key, newest, ",".join(hits), classify_failure(newest)  # failed AT a monitored meta-runner -> count it
     # Not a meta-runner hit -> maybe a monitored build-step failure (matched by step name).
     step_name = match_build_step_failure(failed_ids, config.get("step_names", {}))
     if step_name:
-        return key, newest, step_name  # failed at a monitored build step -> count it (monit-tc)
+        return key, newest, step_name, classify_failure(newest)  # failed at a monitored build step -> count it (monit-tc)
     # Currently red but the failing step is neither a monitored meta-runner nor a monitored
     # build step -> excluded from the metric (monit-tc semantics).
     log.info(
         f"Excluding non-meta-runner failure {btid}@{branch} build {newest.get('id')}: "
         f"failed_step_ids={sorted(failed_ids)} step_type_keys={sorted(config['step_types'])}"
     )
-    return key, newest, None
+    return key, newest, None, None
 
 
 def update_failed_build_metrics(meta_runner_ids):
@@ -647,13 +722,17 @@ def update_failed_build_metrics(meta_runner_ids):
                 for key, b in latest.items()
             ]
             for fut in as_completed(futures):
-                key, build, attributed = fut.result()
+                key, build, attributed, verdict = fut.result()
                 if build is not None:
-                    current[key] = (build, attributed)
+                    current[key] = (build, attributed, verdict)
+
+    still_red = {build.get("id") for build, _, _ in current.values()}
+    for build_id in _VERDICTS_BY_BUILD_ID.keys() - still_red:
+        del _VERDICTS_BY_BUILD_ID[build_id]
 
     FAILED_BUILD_GAUGE.clear()
     exposed = 0
-    for (btid, branch), (build, attributed) in current.items():
+    for (btid, branch), (build, attributed, verdict) in current.items():
         if attributed is None:
             continue  # failed outside a monitored meta-runner -> not a meta-runner failure, skip
         c = configs[btid]
@@ -668,6 +747,8 @@ def update_failed_build_metrics(meta_runner_ids):
             branch=branch,
             build_url=build_url,
             meta_runner_ids=attributed,  # the meta-runner(s) that actually failed
+            cause=verdict.cause,
+            owner=verdict.owner,
         ).set(1)
         exposed += 1
     log.info(

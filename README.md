@@ -24,6 +24,7 @@ Optional:
 | `PROBE_INTERVAL`      | Seconds between probes. default 900                              |
 | `PROBE_TIMEOUT`       | HTTP timeout in seconds for a probe request. default 60          |
 | `EXCLUDE_PROJECT_IDS` | Comma-separated project ids whose whole subtree, including subprojects, is excluded from all metrics |
+| `FAILURE_CAUSE_RULES` | JSON list of rules that set `cause` and `owner` on `teamcity_failed_build`, see [Failed builds](#failed-builds). Without it, only failed tests and compilation errors get a cause |
 
 ## Logging
 
@@ -64,6 +65,41 @@ teamcity_last_build_status{
 | `1`      | Successful build|
 | `0`      | Failed build|
 | `-1`     | No results |
+
+## Failed builds
+
+`teamcity_failed_build` has one series, with value 1, for each build configuration and branch that
+is currently failing at a monitored step:
+
+```text
+teamcity_failed_build{
+  build_type_id="<< ID of the build configuration >>",
+  build_type_name="<< its name >>",
+  project_name="<< name of its project >>",
+  branch="<< branch >>",
+  build_url="<< build configuration URL for that branch >>",
+  meta_runner_ids="<< meta-runners or build step that failed >>",
+  cause="<< why it failed >>",
+  owner="<< user, tooling, infra or unknown >>"
+} 1
+```
+
+`cause` and `owner` come from the rules in `FAILURE_CAUSE_RULES`. The first matching rule wins:
+
+```json
+[
+  {"match": "could not find artifact", "cause": "missing_dependency", "owner": "user"},
+  {"match": "no space left on device", "cause": "agent_disk", "owner": "infra"}
+]
+```
+
+- `match` is a Python regular expression. It ignores case and can match anywhere in the text.
+- `cause` is a short name in `snake_case`. `owner` is `user`, `tooling` or `infra`.
+- Rules are checked against TeamCity's build problems first, then against the failed step in the
+  build log. The token needs permission to download build logs for the second part.
+- Failed tests and compilation errors need no rule: they get `cause="tests"` or
+  `cause="compilation"`, with `owner="user"`.
+- A failure that matches nothing gets `unknown` for both labels.
 
 ## Probe
 

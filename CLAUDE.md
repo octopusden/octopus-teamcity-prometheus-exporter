@@ -6,9 +6,10 @@ Guidance for Claude Code when working in this repository. The terms it uses are 
 ## What this is
 
 A Prometheus exporter that polls the TeamCity REST API and exposes build health as metrics.
-It is a single Python file, `app/main.py`, packaged as a Docker image
-(`python:3.12-slim`, port 8000). There are no tests, and CI only builds the image: see
-"Verifying a change".
+`app/main.py` makes the TeamCity calls and sets the metrics; `app/failure_cause.py` decides why a
+build failed and makes no network calls. Both are packaged as a Docker image (`python:3.12-slim`,
+port 8000). Tests in `tests/` cover `teamcity_failed_build` and its labels only: see "Verifying a
+change".
 
 ## Run locally
 
@@ -23,11 +24,18 @@ Use `LOG_FORMAT=text` for readable local logs (the default is `json`).
 
 ## Verifying a change
 
-There are no automated tests, and this repo provides no TeamCity instance to test against:
+Run the tests first. They need no TeamCity, and CI runs them on every push:
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+They don't cover the other metrics, and this repo provides no TeamCity instance to test against:
 use one your token can read.
 
 ```bash
-python -m py_compile app/main.py
+python -m py_compile app/main.py app/failure_cause.py
 (cd app && python -c "import main")      # reads env and defaults; starts nothing without TeamCity
 # then run against TeamCity (see Run locally) and read what is exposed:
 curl -s localhost:8000/metrics | grep '^teamcity_'
@@ -61,6 +69,7 @@ Other env vars:
 - Failed-builds scope: `META_RUNNER_IDS`, `EXCLUDE_PROJECT_IDS`, `WINDOW_DAYS` (7),
   `BUILDS_CHUNK_HOURS` (24), `FAILED_BUILDS_CHUNK_COUNT`, `MAX_WORKERS` (8),
   `BUILD_STEP_PATTERNS` ("Build & Publish,Publish").
+- Failure causes: `FAILURE_CAUSE_RULES`, see "Failure causes".
 - Chain duration: `START_PROJECT_CHAIN`, `STOP_PROJECT_CHAIN`.
 
 Every default can be overridden through the environment, so check the deployment's values
@@ -80,7 +89,7 @@ PR and the release notes.
 | `teamcity_project_duration_seconds` | projectId, project_url, project_name, finished_number | chain duration |
 | `teamcity_total_build_configurations` | — | count |
 | `teamcity_jdk_build_configurations` | jdk_version | count per `env.JAVA_HOME` value (or a sentinel such as `not_set`) |
-| `teamcity_failed_build` | build_type_id, build_type_name, project_name, branch, build_url, meta_runner_ids | 1 per currently failing (config, branch); replaced on each completed cycle (see below) |
+| `teamcity_failed_build` | build_type_id, build_type_name, project_name, branch, build_url, meta_runner_ids, cause, owner | 1 per currently failing (config, branch); replaced on each completed cycle (see below) |
 | `teamcity_exporter_probe_success_total` | — | counter; stops increasing when the exporter can't get correct answers from TeamCity |
 
 Gotchas:
@@ -97,6 +106,9 @@ Gotchas:
 - `meta_runner_ids="<attribution-error>"` on `teamcity_failed_build` means a TeamCity lookup
   failed during the recovery or step check. The series is kept (value 1) but the failure is
   not confirmed to be at a monitored step.
+- `cause` and `owner` can change while a build stays red, for example after a rule change or once
+  a log can be read. That starts a new series, so count distinct `build_type_id` and `branch`
+  when a query looks back over time.
 - `finished_number` makes `teamcity_project_duration_seconds` grow one series per chain run.
 - Archived projects and `EXCLUDE_PROJECT_IDS` subtrees, by update path:
   - Status, duration, project duration and JDK metrics: both are filtered. If the archived
@@ -113,8 +125,31 @@ Gotchas:
   cleared gauge is briefly empty: `teamcity_jdk_build_configurations` has no series while the
   JDK versions are being fetched. Don't rely on sub-minute freshness or on a cycle being atomic.
 
+## Failure causes
+
+`FAILURE_CAUSE_RULES` is a JSON list. The first matching rule wins, so put user rules before
+tooling rules:
+
+```json
+[{"match": "no space left on device", "cause": "agent_disk", "owner": "infra"}]
+```
+
+- `match` is a Python regular expression that ignores case and matches anywhere in the text.
+  `cause` is a `snake_case` name. `owner` is `user`, `tooling` or `infra`.
+- A missing or invalid setting is logged as an error, and the exporter runs without rules.
+- The first match decides: problem text against the rules, problem type (`tests` and
+  `compilation`, both `user`), main error of the failed step in the log, last lines of that step.
+  Otherwise both labels are `unknown`.
+- Only the first failed step is read, never the whole log: errors elsewhere are often unrelated.
+- The log is downloaded only when TeamCity's problems don't decide, so the token must be allowed to
+  download build logs. Without that, those builds stay `unknown` and a warning is logged.
+- A verdict is kept in memory while the build is red. One that failed on an error is tried again in
+  the next cycle.
+- Keep real rules in the deployment settings, because this repository is public.
+
 ## CI / release
 
+- `.github/workflows/test.yml`: every push and pull request runs the tests.
 - `.github/workflows/on-push.yml`: every push builds `ghcr.io/octopusden/octopus-teamcity-prometheus-exporter:<branch>`.
 - `.github/workflows/on-release.yml`: publishing a GitHub release builds `:<tag>` and `:latest`.
 - Release tags follow `release-X.Y.Z` (semver).
