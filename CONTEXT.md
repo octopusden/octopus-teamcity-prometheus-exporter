@@ -39,6 +39,16 @@ If TeamCity can't answer which build is latest or which step failed, the pair is
 failed build labelled `<attribution-error>`, without a confirmed monitored-step failure.
 _Avoid_: red build, broken build, failing config
 
+**Cause**:
+Why a failed build failed, as a short name such as `tests` or `agent_disk`. `unknown` when
+nothing explains it.
+_Avoid_: reason, error, category
+
+**Owner**:
+Who should look at a failed build, judged by its cause: `user` (the project's own code or setup),
+`tooling` (shared build tools), `infra` (agents, network, servers) or `unknown`.
+_Avoid_: assignee, team, responsible
+
 **Excluded subtree**:
 A TeamCity project and all its subprojects that the exporter is told to ignore.
 _Avoid_: blacklist, ignored projects
