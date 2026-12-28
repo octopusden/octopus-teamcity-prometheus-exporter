@@ -68,6 +68,13 @@ _NOISE = re.compile(
     # Maven puts a space before the source, so only a real source tells a frame from a sentence.
     r"|(?:\[[A-Z]+\]\s+)?at [\w.$/<>@-]+ \((?:\w+\.(?:java|kt|groovy|scala)(?::\d+)?|Native Method|Unknown Source)\)"
     r"|(?:\[[A-Z]+\]\s+)?\.\.\. \d+ (?:more|common frames omitted)"
+    # Maven's closing summary, which grows with the number of modules.
+    r"|\[(?:INFO|WARNING|ERROR)\]\s*$"
+    r"|\[INFO\] (?:-{20,}$|Reactor Summary|BUILD FAILURE$|Total time: |Finished at: )"
+    r"|\[INFO\] .+ (?:(?:SUCCESS|FAILURE) \[[^\]]+\]|\.\.+ SKIPPED)$"
+    r"|\[ERROR\]\s+(?:Re-run Maven |For more information about the errors|\[Help \d+\]"
+    r"|After correcting the problems, |mvn <args> )"
+    r"|\[Maven Watcher\]"
     r"|Process exited with code -?\d+"
     r"|(?:Error message: )?Step .+ failed$"
     r"|Step \d+/\d+: "
