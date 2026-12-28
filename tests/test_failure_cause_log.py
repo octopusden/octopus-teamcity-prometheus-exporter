@@ -111,6 +111,29 @@ def test_long_stack_trace_does_not_push_the_useful_line_out():
     assert verdict_for(lines, rule("python3.9: No such file")) is not None
 
 
+@pytest.mark.parametrize("frame", [
+    "    at org.apache.maven.cli.MavenCli.main (MavenCli.java:192)",
+    "    at jdk.internal.reflect.NativeMethodAccessorImpl.invoke0 (Native Method)",
+    "    at com.sun.proxy.$Proxy32.load (Unknown Source)",
+    "[ERROR] \tat com.acme.Task.run(Task.java:12)",
+    "[ERROR]     at com.acme.TaskKt.run (Task.kt:12)",
+    "[ERROR] \t... 25 more",
+])
+def test_long_maven_stack_trace_does_not_push_the_useful_line_out(frame):
+    lines = failed_step("python3.9: No such file or directory", *[frame] * 60)
+    assert verdict_for(lines, rule("python3.9: No such file")) is not None
+
+
+@pytest.mark.parametrize("line", [
+    "at startup (attempt 3) the disk was full",
+    "at registry.example.com (port 443) the connection was refused",
+    "[ERROR] at least one module failed (see above)",
+    "[ERROR] ... 3 tests skipped",
+])
+def test_text_that_only_resembles_a_stack_frame_is_kept(line):
+    assert line in read_failed_step(failed_step(line)).last_lines
+
+
 def test_main_error_is_checked_before_the_last_lines():
     lines = failed_step(
         "connection timeout, retrying",

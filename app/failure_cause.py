@@ -64,8 +64,10 @@ _STEP_FAILED = re.compile(r"^Step .+ failed$")
 # Lines that carry no reason, or repeat step names and command lines that rules could match by accident.
 _NOISE = re.compile(
     r"^\s*(?:"
-    r"at [\w.$/<>@-]+\("
-    r"|\.\.\. \d+ (?:more|common frames omitted)"
+    r"(?:\[[A-Z]+\]\s+)?at [\w.$/<>@-]+\("
+    # Maven puts a space before the source, so only a real source tells a frame from a sentence.
+    r"|(?:\[[A-Z]+\]\s+)?at [\w.$/<>@-]+ \((?:\w+\.(?:java|kt|groovy|scala)(?::\d+)?|Native Method|Unknown Source)\)"
+    r"|(?:\[[A-Z]+\]\s+)?\.\.\. \d+ (?:more|common frames omitted)"
     r"|Process exited with code -?\d+"
     r"|(?:Error message: )?Step .+ failed$"
     r"|Step \d+/\d+: "
