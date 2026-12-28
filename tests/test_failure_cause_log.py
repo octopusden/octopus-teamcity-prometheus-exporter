@@ -111,6 +111,66 @@ def test_long_stack_trace_does_not_push_the_useful_line_out():
     assert verdict_for(lines, rule("python3.9: No such file")) is not None
 
 
+@pytest.mark.parametrize("frame", [
+    "    at org.apache.maven.cli.MavenCli.main (MavenCli.java:192)",
+    "    at jdk.internal.reflect.NativeMethodAccessorImpl.invoke0 (Native Method)",
+    "    at com.sun.proxy.$Proxy32.load (Unknown Source)",
+    "[ERROR] \tat com.acme.Task.run(Task.java:12)",
+    "[ERROR]     at com.acme.TaskKt.run (Task.kt:12)",
+    "[ERROR] \t... 25 more",
+])
+def test_long_maven_stack_trace_does_not_push_the_useful_line_out(frame):
+    lines = failed_step("python3.9: No such file or directory", *[frame] * 60)
+    assert verdict_for(lines, rule("python3.9: No such file")) is not None
+
+
+@pytest.mark.parametrize("line", [
+    "at startup (attempt 3) the disk was full",
+    "at registry.example.com (port 443) the connection was refused",
+    "[ERROR] at least one module failed (see above)",
+    "[ERROR] ... 3 tests skipped",
+])
+def test_text_that_only_resembles_a_stack_frame_is_kept(line):
+    assert line in read_failed_step(failed_step(line)).last_lines
+
+
+def test_maven_closing_summary_does_not_push_the_useful_line_out():
+    lines = failed_step(
+        "Could not connect to database",
+        "[Maven Watcher] ",
+        "[INFO] ------------------------------------------------------------------------",
+        "[INFO] Reactor Summary for demo-parent 1.0:",
+        "[INFO] ",
+        "[INFO] demo-parent ........................................ SUCCESS [  7.287 s]",
+        "[INFO] a module name too long for the dots of the summary FAILURE [01:02 min]",
+        *(f"[INFO] demo-module-{n} .............................. SKIPPED" for n in range(60)),
+        "[INFO] BUILD FAILURE",
+        "[INFO] Total time:  29.349 s",
+        "[INFO] Finished at: 2026-01-01T10:00:00Z",
+        "[Maven Watcher] done writing report",
+        "[ERROR] Failed to execute goal com.acme:demo-plugin:1.0:generate on project demo: exit code 11",
+        "[ERROR] ",
+        "[ERROR] Re-run Maven using the -X switch to enable full debug logging.",
+        "[ERROR] For more information about the errors and possible solutions, please read:",
+        "[ERROR] [Help 1] http://example.com/MojoExecutionException",
+        "[ERROR] After correcting the problems, you can resume the build with the command",
+        "[ERROR]   mvn <args> -rf :demo",
+    )
+    assert read_failed_step(lines).last_lines == (
+        "Could not connect to database",
+        "[ERROR] Failed to execute goal com.acme:demo-plugin:1.0:generate on project demo: exit code 11",
+    )
+
+
+@pytest.mark.parametrize("line", [
+    "[INFO] QUALITY GATE STATUS: FAILED - View details on https://example.com",
+    "[ERROR] After correcting the clock the server refused the token",
+    "[INFO] login FAILURE for user demo",
+])
+def test_maven_output_outside_the_closing_summary_is_kept(line):
+    assert line in read_failed_step(failed_step(line)).last_lines
+
+
 def test_main_error_is_checked_before_the_last_lines():
     lines = failed_step(
         "connection timeout, retrying",
