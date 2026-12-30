@@ -198,6 +198,22 @@ _MONITORED_META_RUNNERS = set()
 # The `id` equals the build-step `type` a config runs, so it's exactly what we match failures on.
 _RECIPES_OVERVIEW_PATH = "/app/recipes/overview/all"
 
+# ===== Skip verdicts from the Components Registry (optional) =====
+# For the build configurations of these templates, say whether the component they build is still
+# maintained. Off unless both COMPONENTS_REGISTRY_URL and COMPONENTS_REGISTRY_TEMPLATE_IDS are set.
+COMPONENTS_REGISTRY_URL = os.environ.get("COMPONENTS_REGISTRY_URL", "").rstrip("/")
+COMPONENTS_REGISTRY_TEMPLATE_IDS = [
+    t.strip() for t in os.environ.get("COMPONENTS_REGISTRY_TEMPLATE_IDS", "").split(",") if t.strip()
+]
+COMPONENTS_REGISTRY_TIMEOUT = int(os.environ.get("COMPONENTS_REGISTRY_TIMEOUT", "60"))
+# Build configuration parameter that holds the component name.
+COMPONENT_NAME_PARAMETER = os.environ.get("COMPONENT_NAME_PARAMETER", "COMPONENT_NAME")
+
+SKIP_COMPONENT_ARCHIVED = "component_archived"
+SKIP_VERSION_UNSUPPORTED = "version_unsupported"
+SKIP_CONFIGURATION_INACTIVE = "configuration_inactive"
+SKIP_REASONS = (SKIP_COMPONENT_ARCHIVED, SKIP_VERSION_UNSUPPORTED, SKIP_CONFIGURATION_INACTIVE)
+
 HEADERS = {
     "Authorization": f"Bearer {TOKEN}",
     "Accept": "application/json"
@@ -207,6 +223,12 @@ BUILD_STATUS_GAUGE = Gauge(
     "teamcity_last_build_status",
     "Last build status for build configurations from a template",
     ["build_type_name", "template_id", "build_type_id", "build_url"]
+)
+
+BUILD_SKIP_GAUGE = Gauge(
+    "teamcity_build_configuration_skip",
+    "1 when the status of this build configuration should not be counted, for the given reason; else 0",
+    ["template_id", "build_type_id", "reason"]
 )
 
 BUILD_DURATION_GAUGE = Gauge(
@@ -1038,6 +1060,108 @@ def update_jdk_metrics(excluded_ids=None):
         log.error(f"Error updating JDK metrics: {e}")
 
 
+def _registry_get_json(path):
+    """GET a Components Registry path (no authentication) and return the parsed JSON."""
+    r = requests.get(f"{COMPONENTS_REGISTRY_URL}{path}", headers={"Accept": "application/json"},
+                     timeout=COMPONENTS_REGISTRY_TIMEOUT)
+    r.raise_for_status()
+    return r.json()
+
+
+def get_archived_components():
+    """Return the names of all archived components in the Components Registry."""
+    data = _registry_get_json("/rest/api/2/components")
+    return {c["id"] for c in data["components"] if c.get("archived")}
+
+
+def is_version_unsupported(build_number):
+    """
+    Whether the registry marks the version a build tested as not supported for escrow.
+
+    The build number must look like "<component>:<version>"; any other number is never unsupported.
+    A version the registry does not know (404) is not unsupported either.
+    """
+    component, separator, version = (build_number or "").partition(":")
+    if not separator or not component or not version:
+        return False
+    try:
+        data = _registry_get_json(
+            f"/rest/api/2/components/{quote(component, safe='')}/versions/{quote(version, safe='')}")
+    except requests.HTTPError as e:
+        if e.response.status_code == 404:
+            return False
+        raise
+    return (data.get("escrow") or {}).get("generation") == "UNSUPPORTED"
+
+
+def get_component_names(template_id):
+    """Map each active build configuration id of the template to its component name parameter, if set."""
+    data = _tc_get_json("/app/rest/buildTypes", params={
+        "locator": f"template:{template_id},paused:false",
+        "fields": f"buildType(id,parameters($locator(name:{COMPONENT_NAME_PARAMETER}),property(name,value)))"
+    })
+    return {
+        cfg["id"]: prop["value"]
+        for cfg in data.get("buildType", [])
+        for prop in (cfg.get("parameters") or {}).get("property", [])
+        if prop.get("name") == COMPONENT_NAME_PARAMETER and prop.get("value")
+    }
+
+
+# Last known skip reason (or None) per (template_id, build_type_id). Used only by the status loop.
+_skip_reasons = {}
+
+
+def update_skip_metrics(template_id, last_builds):
+    """
+    Set BUILD_SKIP_GAUGE for every build configuration of a template.
+
+    last_builds maps build configuration id to the last build whose status was just exported, so both
+    metrics describe the same build. A version counts as unsupported only while that build is failed:
+    a successful build is a valid result. Every reason is always written, as 1 or 0, so that a query over
+    a time window sees a verdict end. If the registry can't answer, the previous verdicts stay.
+
+    Raises:
+        Exception: If the archived components or the component names can't be read; nothing is changed then.
+    """
+    archived = get_archived_components()
+    component_names = get_component_names(template_id)
+
+    failed = {cid: b.get("number") for cid, b in last_builds.items() if b["status"] == "FAILURE"}
+    unsupported = {}
+    for cid, number in failed.items():
+        if component_names.get(cid) in archived:
+            continue
+        try:
+            unsupported[cid] = is_version_unsupported(number)
+        except (requests.RequestException, ValueError) as e:
+            previous = _skip_reasons.get((template_id, cid))
+            unsupported[cid] = previous == SKIP_VERSION_UNSUPPORTED
+            log.warning(f"Could not check version {number} in the registry: {e}; keeping the previous verdict")
+
+    reasons = {}
+    for cid in last_builds:
+        if component_names.get(cid) in archived:
+            reasons[(template_id, cid)] = SKIP_COMPONENT_ARCHIVED
+        elif unsupported.get(cid):
+            reasons[(template_id, cid)] = SKIP_VERSION_UNSUPPORTED
+        else:
+            reasons[(template_id, cid)] = None
+    # Paused, deleted or newly archived in TeamCity: BUILD_STATUS_GAUGE keeps their last value until restart.
+    for key in _skip_reasons:
+        if key[0] == template_id and key not in reasons:
+            reasons[key] = SKIP_CONFIGURATION_INACTIVE
+
+    for key, active_reason in reasons.items():
+        for reason in SKIP_REASONS:
+            BUILD_SKIP_GAUGE.labels(
+                template_id=template_id, build_type_id=key[1], reason=reason
+            ).set(1 if reason == active_reason else 0)
+    _skip_reasons.update(reasons)
+    skipped = sum(1 for reason in reasons.values() if reason)
+    log.info(f"Skip metrics updated for template {template_id}: {skipped} of {len(reasons)} skipped")
+
+
 def update_build_status_metrics():
     """
     Update only BUILD_STATUS_GAUGE metrics for all build configurations from configured templates.
@@ -1045,6 +1169,7 @@ def update_build_status_metrics():
     Skips archived projects and configs under the EXCLUDE_PROJECT_IDS subtrees (subprojects included).
     """
     log.info("Updating build status metrics")
+    last_builds = {}
 
     try:
         archived_projects = get_archived_projects()
@@ -1059,6 +1184,7 @@ def update_build_status_metrics():
                     continue
 
                 last_build = get_last_build_status(cfg["id"])
+                last_builds.setdefault(template_id, {})[cfg["id"]] = last_build
                 status = last_build['status']
                 status_value = {"SUCCESS": 1, "FAILURE": 0, "NO_BUILDS": -1}.get(status, -1)
 
@@ -1073,6 +1199,19 @@ def update_build_status_metrics():
 
     except Exception as e:
         log.error(f"Error updating build status metrics: {e}")
+        return
+
+    # After all statuses, so that a slow or failing registry never delays or breaks them.
+    if not COMPONENTS_REGISTRY_URL:
+        return
+    for template_id in COMPONENTS_REGISTRY_TEMPLATE_IDS:
+        try:
+            if template_id not in last_builds:
+                log.warning(f"Skip metrics: template {template_id} is not watched or has no build configurations")
+                continue
+            update_skip_metrics(template_id, last_builds[template_id])
+        except Exception as e:
+            log.error(f"Error updating skip metrics of template {template_id}: {e}")
 
 
 def fetch_and_update_full_metrics():

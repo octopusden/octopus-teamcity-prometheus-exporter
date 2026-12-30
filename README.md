@@ -24,6 +24,10 @@ Optional:
 | `PROBE_INTERVAL`      | Seconds between probes. default 900                              |
 | `PROBE_TIMEOUT`       | HTTP timeout in seconds for a probe request. default 60          |
 | `EXCLUDE_PROJECT_IDS` | Comma-separated project ids whose whole subtree, including subprojects, is excluded from all metrics |
+| `COMPONENTS_REGISTRY_URL` | Components Registry URL. Together with the next variable turns on `teamcity_build_configuration_skip`. default empty (off) |
+| `COMPONENTS_REGISTRY_TEMPLATE_IDS` | Comma-separated template ids to check in the registry; each must also be in `TEAMCITY_TEMPLATE_IDS`. default empty (off) |
+| `COMPONENTS_REGISTRY_TIMEOUT` | HTTP timeout in seconds for a registry request. default 60 |
+| `COMPONENT_NAME_PARAMETER` | Build configuration parameter that holds the component name. default `COMPONENT_NAME` |
 | `FAILURE_CAUSE_RULES` | JSON list of rules that set `cause` and `owner` on `teamcity_failed_build`, see [Failed builds](#failed-builds). Without it, only failed tests and compilation errors get a cause |
 
 ## Logging

@@ -8,8 +8,8 @@ Guidance for Claude Code when working in this repository. The terms it uses are 
 A Prometheus exporter that polls the TeamCity REST API and exposes build health as metrics.
 `app/main.py` makes the TeamCity calls and sets the metrics; `app/failure_cause.py` decides why a
 build failed and makes no network calls. Both are packaged as a Docker image (`python:3.12-slim`,
-port 8000). Tests in `tests/` cover `teamcity_failed_build` and its labels only: see "Verifying a
-change".
+port 8000). Tests in `tests/` cover `teamcity_failed_build` with its labels and
+`teamcity_build_configuration_skip`: see "Verifying a change".
 
 ## Run locally
 
@@ -51,7 +51,7 @@ For a change to one update path, the quickest check is to call its update functi
 | Loop | Interval env (default) | Sets |
 |---|---|---|
 | full metrics | `SCRAPE_INTERVAL` (84600) | JDK distribution, total configs, status, duration, project chain duration |
-| status | `STATUS_SCRAPE_INTERVAL` (1800) | status only |
+| status | `STATUS_SCRAPE_INTERVAL` (1800) | status, then skip verdicts |
 | known-answer probe | `PROBE_INTERVAL` (900), `PROBE_TEMPLATE_ID` (`CDRelease`), `PROBE_TIMEOUT` (60) | `teamcity_exporter_probe_success_total` |
 | failed builds | `FAILED_BUILDS_SCRAPE_INTERVAL` (86400) | `teamcity_failed_build` |
 
@@ -70,6 +70,8 @@ Other env vars:
   `BUILDS_CHUNK_HOURS` (24), `FAILED_BUILDS_CHUNK_COUNT`, `MAX_WORKERS` (8),
   `BUILD_STEP_PATTERNS` ("Build & Publish,Publish").
 - Failure causes: `FAILURE_CAUSE_RULES`, see "Failure causes".
+- Skip verdicts: `COMPONENTS_REGISTRY_URL`, `COMPONENTS_REGISTRY_TEMPLATE_IDS` (both unset: off),
+  `COMPONENTS_REGISTRY_TIMEOUT` (60), `COMPONENT_NAME_PARAMETER` (`COMPONENT_NAME`), see "Skip verdicts".
 - Chain duration: `START_PROJECT_CHAIN`, `STOP_PROJECT_CHAIN`.
 
 Every default can be overridden through the environment, so check the deployment's values
@@ -85,7 +87,8 @@ PR and the release notes.
 | Metric | Labels | Value |
 |---|---|---|
 | `teamcity_last_build_status` | build_type_name, template_id, build_type_id, build_url | 1 success, 0 failure, -1 other/none |
-| `teamcity_last_build_duration_seconds` | same | only set when the last build succeeded |
+| `teamcity_build_configuration_skip` | template_id, build_type_id, reason | 1 when the status should not be counted for that reason, else 0 |
+| `teamcity_last_build_duration_seconds` | same as `teamcity_last_build_status` | only set when the last build succeeded |
 | `teamcity_project_duration_seconds` | projectId, project_url, project_name, finished_number | chain duration |
 | `teamcity_total_build_configurations` | — | count |
 | `teamcity_jdk_build_configurations` | jdk_version | count per `env.JAVA_HOME` value (or a sentinel such as `not_set`) |
@@ -124,6 +127,28 @@ Gotchas:
   default). So a scrape in the middle of a cycle can see a mix of old and new values, and a
   cleared gauge is briefly empty: `teamcity_jdk_build_configurations` has no series while the
   JDK versions are being fetched. Don't rely on sub-minute freshness or on a cycle being atomic.
+
+## Skip verdicts
+
+`teamcity_build_configuration_skip` says which statuses a success rate should leave out. It covers the
+templates in `COMPONENTS_REGISTRY_TEMPLATE_IDS`; they must also be in `TEAMCITY_TEMPLATE_IDS`.
+
+| `reason` | 1 when |
+|---|---|
+| `component_archived` | the component in `COMPONENT_NAME_PARAMETER` is archived in the Components Registry |
+| `version_unsupported` | the last build failed and the registry marks its version (build number `<component>:<version>`) as escrow `UNSUPPORTED` |
+| `configuration_inactive` | the configuration was seen before and is now paused, deleted or archived in TeamCity |
+
+- At most one reason is 1. All three are always written, so a query over a time window sees a verdict end.
+- The verdicts are set after all statuses. A registry failure keeps the previous ones and never touches
+  the statuses. After a restart there are none until the registry answers.
+- Use the same time window on both sides, longer than the scrape interval:
+
+```promql
+last_over_time(teamcity_last_build_status{template_id="T"}[31m])
+  unless on(template_id, build_type_id)
+(last_over_time(teamcity_build_configuration_skip{template_id="T"}[31m]) == 1)
+```
 
 ## Failure causes
 
