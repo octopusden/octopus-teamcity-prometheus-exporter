@@ -58,6 +58,12 @@ A project TeamCity has archived. Its build configurations are skipped like an ex
 subtree, but the exporter finds them by itself.
 _Avoid_: inactive project, deleted project
 
+**Skip verdict**:
+Whether the status of a build configuration should be left out of a success rate, and why: its
+component is archived, its failed version is not supported, or the configuration is no longer active.
+The status itself is still exported.
+_Avoid_: excluded (that is a subtree the exporter never reads), ignored, filtered
+
 **Known-answer probe**:
 A question asked of TeamCity whose correct answer is known to be non-empty. Each correct
 answer is counted, so a counter that stops moving means no metric from this exporter can be
